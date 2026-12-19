@@ -923,6 +923,70 @@ $Items = @(
  @{ G='PERFORMANCE / FPS'; Id='automaint'; On=$false; T='ADVANCED: disable automatic maintenance';
     D='Stops Windows running scheduled maintenance (defrag, scans) on its own - no surprise mid-game slowdowns. Run them manually instead. Off by default.';
     Run={ RegSet 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' 'MaintenanceDisabled' 1 } },
+ @{ G='PERFORMANCE / FPS'; Id='startupmgr'; On=$false; T='Startup manager (choose what launches at boot)';
+    D='Opens a list of everything that starts with Windows. Untick what you do not need to speed up boot. Fully reversible - re-tick and Apply. Disabled items are backed up.';
+    Run={
+        $disabledKey = 'HKCU:\Software\WEFIX\DisabledStartup'
+        $bakFolder = Join-Path $BK 'DisabledStartup'
+        $entries = New-Object System.Collections.Generic.List[object]
+        foreach ($rp in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+            if (Test-Path $rp) {
+                $gp = Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue
+                foreach ($pr in $gp.PSObject.Properties) { if ($pr.Name -notmatch '^PS') { $entries.Add([pscustomobject]@{ Name = $pr.Name; Kind = 'reg'; Path = $rp; Value = $pr.Value; Enabled = $true }) } }
+            }
+        }
+        foreach ($sf in "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") {
+            if (Test-Path $sf) { Get-ChildItem -Path $sf -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | ForEach-Object { $entries.Add([pscustomobject]@{ Name = $_.Name; Kind = 'file'; Path = $_.FullName; Value = $sf; Enabled = $true }) } }
+        }
+        if (Test-Path $disabledKey) {
+            $dg = Get-ItemProperty -Path $disabledKey -ErrorAction SilentlyContinue
+            foreach ($pr in $dg.PSObject.Properties) { if ($pr.Name -notmatch '^PS') { $entries.Add([pscustomobject]@{ Name = $pr.Name; Kind = 'reg'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Value = $pr.Value; Enabled = $false }) } }
+        }
+        if (Test-Path $bakFolder) { Get-ChildItem -Path $bakFolder -File -ErrorAction SilentlyContinue | ForEach-Object { $entries.Add([pscustomobject]@{ Name = $_.Name; Kind = 'file'; Path = $_.FullName; Value = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"; Enabled = $false }) } }
+        if ($entries.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('No startup programs found.', 'WEFIX - Startup manager'); return }
+        $dlg = New-Object System.Windows.Forms.Form
+        $dlg.Text = 'WEFIX - Startup manager'
+        $dlg.ClientSize = New-Object System.Drawing.Size(560, 500)
+        $dlg.StartPosition = 'CenterScreen'
+        $dlg.BackColor = [System.Drawing.Color]::FromArgb(20, 24, 33)
+        $dlg.ForeColor = [System.Drawing.Color]::White
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = 'Ticked = starts with Windows. Untick to disable (reversible: re-tick and Apply).'
+        $lbl.SetBounds(12, 10, 536, 34)
+        $clb = New-Object System.Windows.Forms.CheckedListBox
+        $clb.SetBounds(12, 48, 536, 388)
+        $clb.CheckOnClick = $true
+        $clb.BackColor = [System.Drawing.Color]::FromArgb(28, 33, 44)
+        $clb.ForeColor = [System.Drawing.Color]::White
+        foreach ($e in $entries) { [void]$clb.Items.Add(($e.Name + '   [' + $e.Kind + ']'), [bool]$e.Enabled) }
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = 'Apply'; $ok.SetBounds(372, 450, 84, 34); $ok.DialogResult = 'OK'
+        $cx = New-Object System.Windows.Forms.Button
+        $cx.Text = 'Cancel'; $cx.SetBounds(464, 450, 84, 34); $cx.DialogResult = 'Cancel'
+        $dlg.Controls.AddRange(@($lbl, $clb, $ok, $cx))
+        $dlg.AcceptButton = $ok; $dlg.CancelButton = $cx
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { Log '   startup manager: cancelled'; return }
+        if (-not (Test-Path $disabledKey)) { New-Item -Path $disabledKey -Force | Out-Null }
+        if (-not (Test-Path $bakFolder)) { New-Item -ItemType Directory -Path $bakFolder -Force | Out-Null }
+        $dis = 0; $ena = 0
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $e = $entries[$i]; $checked = $clb.GetItemChecked($i)
+            if ($e.Enabled -and -not $checked) {
+                try {
+                    if ($e.Kind -eq 'reg') { RegSet $disabledKey $e.Name ([string]$e.Value) 'String'; Remove-ItemProperty -Path $e.Path -Name $e.Name -ErrorAction SilentlyContinue }
+                    else { Move-Item -Path $e.Path -Destination (Join-Path $bakFolder (Split-Path $e.Path -Leaf)) -Force -ErrorAction SilentlyContinue }
+                    $dis++; Log ('   disabled startup: ' + $e.Name)
+                } catch {}
+            } elseif (-not $e.Enabled -and $checked) {
+                try {
+                    if ($e.Kind -eq 'reg') { RegSet $e.Path $e.Name ([string]$e.Value) 'String'; Remove-ItemProperty -Path $disabledKey -Name $e.Name -ErrorAction SilentlyContinue }
+                    else { Move-Item -Path $e.Path -Destination (Join-Path $e.Value (Split-Path $e.Path -Leaf)) -Force -ErrorAction SilentlyContinue }
+                    $ena++; Log ('   re-enabled startup: ' + $e.Name)
+                } catch {}
+            }
+        }
+        Log ('   startup manager: ' + $dis + ' disabled, ' + $ena + ' re-enabled (restart to see effect)')
+    } },
  @{ G='PERFORMANCE / FPS'; Id='obsprep'; On=$false; T='OBS / streaming prep (lower CPU while live)';
     D='Sets OBS to Above Normal priority (persistent) and turns on hardware GPU scheduling so streaming uses less CPU; also bumps OBS now if it is running. Tip: in OBS set Encoder to NVENC. Off by default - tick it if you stream. Reverted by Restore.';
     Run={
@@ -1173,7 +1237,7 @@ $Items = @(
         try { Clear-RecycleBin -Force -ErrorAction Stop; Add-Freed $b; Log ("   Recycle Bin emptied ({0})" -f (Fmt-Size $b)) } catch { Log '   Recycle Bin already empty' }
     } },
 
- @{ G='FIVEM CACHE'; Id='fivemserver'; On=$true; Clean='fivem'; T='FiveM server cache';
+ @{ G='FIVEM CACHE'; Id='fivemserver'; On=$false; Clean='fivem'; T='FiveM server cache';
     D='Clears server-cache, server-cache-priv and nui-storage. Fixes stutter, texture loss and join crashes.';
     Run={
         if (Test-FiveMRunning) { Log '   FiveM is running - close it first, skipped'; return }
@@ -1181,7 +1245,7 @@ $Items = @(
             Add-Freed (Clear-Folder (Join-Path $FiveMDir "FiveM.app\data\$d"))
         }
     } },
- @{ G='FIVEM CACHE'; Id='fivemcache'; On=$true; Clean='fivem'; T='FiveM cache, logs + crash files';
+ @{ G='FIVEM CACHE'; Id='fivemcache'; On=$false; Clean='fivem'; T='FiveM cache, logs + crash files';
     D='Clears FiveM data\cache (keeps the "game" folder so nothing re-downloads), logs and crash dumps.';
     Run={
         if (Test-FiveMRunning) { Log '   FiveM is running - close it first, skipped'; return }
@@ -1380,6 +1444,36 @@ $Items = @(
         try { Start-Service -Name 'EventLog' -ErrorAction SilentlyContinue } catch {}
         Log '   Windows event / trace logging turned back ON (restart needed)'
     } },
+ @{ G='REPAIR / HEALTH'; Id='ddunv'; On=$false; T='Clean-remove NVIDIA driver (DDU-style)';
+    D='Fully removes the NVIDIA display driver and its leftovers (packages, folders, registry) so you can install a fresh one. Asks first and makes a restore point. NVIDIA only. After it finishes, RESTART and install the new driver.';
+    Run={
+        if ($Hw.Gpu -notmatch 'NVIDIA|GeForce|GTX|RTX') { Log '   no NVIDIA GPU detected - skipped'; return }
+        $msg = "Clean-remove the NVIDIA display driver (DDU-style)?`n`nBefore continuing:`n  1. Download the driver you will reinstall (keep it offline).`n  2. Save your work.`n`nThe screen may flicker or drop to low resolution during removal. When it finishes, RESTART and install the fresh driver.`n`nA restore point is made first."
+        $ans = [System.Windows.Forms.MessageBox]::Show($msg, 'WEFIX - Clean NVIDIA driver', 'YesNo', 'Warning', 'Button2')
+        if ("$ans" -ne 'Yes') { Log '   NVIDIA driver removal cancelled.'; return }
+        New-WefixRestorePoint 'before NVIDIA driver removal'
+        Log '[*] Clean-removing NVIDIA driver (please wait)...'
+        foreach ($svc in 'NVDisplay.ContainerLocalSystem', 'NvContainerLocalSystem', 'nvagent', 'NvTelemetryContainer') { try { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue } catch {} }
+        foreach ($pn in 'nvcontainer', 'nvsphelper64', 'nvtelemetrycontainer') { Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+        [System.Windows.Forms.Application]::DoEvents()
+        $n = Invoke-Pumped {
+            $count = 0; $cur = ''
+            foreach ($l in (& pnputil.exe /enum-drivers)) {
+                if ($l -match 'Published Name\s*:\s*(oem\d+\.inf)') { $cur = $Matches[1] }
+                elseif ($cur -and $l -match 'Provider Name\s*:\s*(.+?)\s*$' -and $Matches[1] -match 'NVIDIA') { & pnputil.exe /delete-driver $cur /uninstall /force 2>&1 | Out-Null; $count++; $cur = '' }
+            }
+            $count
+        } $null 240
+        if ([int]$n -gt 0) {
+            foreach ($p in @("$env:ProgramFiles\NVIDIA Corporation", "${env:ProgramFiles(x86)}\NVIDIA Corporation", "$env:ProgramData\NVIDIA Corporation", "$env:ProgramData\NVIDIA")) { if (Test-Path $p) { try { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue } catch {} } }
+            foreach ($rk in 'HKLM:\SOFTWARE\NVIDIA Corporation', 'HKLM:\SOFTWARE\WOW6432Node\NVIDIA Corporation') { if (Test-Path $rk) { try { Remove-Item $rk -Recurse -Force -ErrorAction SilentlyContinue } catch {} } }
+            Log ('   removed ' + $n + ' NVIDIA driver package(s) + folders + registry')
+            [System.Windows.Forms.MessageBox]::Show("NVIDIA driver removed ($n package(s)).`n`nRESTART the PC now, then install the fresh driver you downloaded.`n`nLow screen resolution until then is normal.", 'WEFIX - NVIDIA driver removed', 'OK', 'Information') | Out-Null
+        } else {
+            Log '   no NVIDIA driver packages matched - nothing removed'
+            [System.Windows.Forms.MessageBox]::Show("No NVIDIA driver packages were found to remove.`n`nIf the driver is still present, use DDU in Safe Mode for a full clean.", 'WEFIX - NVIDIA driver', 'OK', 'Warning') | Out-Null
+        }
+    } },
  @{ G='REPAIR / HEALTH'; Id='dismcheck'; On=$false; Repair=$true; T='DISM - quick health check';
     D='Checks the Windows image for corruption without fixing. Fast. Run this first if Windows acts up.';
     Cmd='DISM /Online /Cleanup-Image /ScanHealth' },
@@ -1389,6 +1483,12 @@ $Items = @(
  @{ G='REPAIR / HEALTH'; Id='sfc'; On=$true; Repair=$true; T='SFC - fix corrupt system files';
     D='System File Checker repairs damaged Windows files (fixes crashes, errors, broken features). Run after DISM. 5-15 min.';
     Cmd='sfc /scannow' },
+ @{ G='REPAIR / HEALTH'; Id='optdrives'; On=$false; Repair=$true; T='Optimize drives (SSD TRIM / HDD defrag)';
+    D='Runs Windows drive optimization on every fixed drive - TRIM on SSDs, defragment on HDDs. Windows picks the right one per drive. Safe; HDDs can take a while.';
+    Cmd=@'
+echo Optimizing all fixed drives (TRIM on SSDs, defrag on HDDs)...
+powershell -NoProfile -Command "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object { Write-Host ('Optimizing ' + $_.DriveLetter + ':'); Optimize-Volume -DriveLetter $_.DriveLetter -Verbose }"
+'@ },
  @{ G='REPAIR / HEALTH'; Id='chkdsk'; On=$false; Repair=$true; T='CHKDSK - scan the system drive';
     D='Read-only check of the C: drive for file-system errors. Safe, no restart. Reports problems to fix.';
     Cmd='chkdsk %SystemDrive% /scan' },
@@ -1443,6 +1543,12 @@ start "" https://www.microsoft.com/en-us/download/details.aspx?id=35
         Set-SvcSafe @('TrkWks', 'lfsvc', 'SEMgrSvc', 'MapsBroker') 'Disabled'
         Set-SvcSafe @('stisvc', 'WdiServiceHost', 'WdiSystemHost', 'SSDPSRV', 'WebClient') 'Manual'
     } },
+ @{ G='SERVICES (BACKED UP, RESTORABLE)'; Id='safesvc'; On=$true; T='More safe services (set to Manual, start on demand)';
+    D='Sets rarely-used services to Manual so they do not run at boot but still start if ever needed (zero breakage): Fax, biometrics, smart card, AllJoyn, Wallet, Phone, error reporting, compat assistant, WMP sharing, diagnostics hub. Also disables RemoteRegistry + RetailDemo (safe). Backed up + restorable.';
+    Run={
+        Set-SvcSafe @('Fax', 'WbioSrvc', 'WMPNetworkSvc', 'WalletService', 'PhoneSvc', 'AJRouter', 'SCardSvr', 'ScDeviceEnum', 'SCPolicySvc', 'WerSvc', 'PcaSvc', 'diagnosticshub.standardcollector.service') 'Manual'
+        Set-SvcSafe @('RemoteRegistry', 'RetailDemo') 'Disabled'
+    } },
  @{ G='SERVICES (BACKED UP, RESTORABLE)'; Id='rgbsvc'; On=$false; T='ADVANCED: RGB + case LCD services off';
     D='MSI Mystic Light / MSI Center / LightKeeper / Aorus LCD. RGB falls back to default, and MSI Center fan or performance modes stop applying. Off by default.';
     Run={
@@ -1464,6 +1570,41 @@ start "" https://www.microsoft.com/en-us/download/details.aspx?id=35
         }
         RegSet $ctl 'SvcHostSplitThresholdInKB' 33554432
         Log '   svchost merge set (takes effect after restart)'
+    } },
+ @{ G='DEBLOAT (SAFE)'; Id='xboxremove'; On=$false; T='Remove Xbox app + Game Bar (optional)';
+    D='Uninstalls the Xbox app, Game Bar and Gaming Services for this user. OFF by default - some games and Game Pass need them. Asks first, and you can bring them back with the Install option below.';
+    Run={
+        $msg = "Remove the Xbox app, Game Bar and Gaming Services?`n`nSome games and Game Pass use these for overlay, achievements, captures and sign-in. If a game needs them, run 'Install / restore Xbox + Game Bar' to bring them back.`n`nRemove them now?"
+        $ans = [System.Windows.Forms.MessageBox]::Show($msg, 'WEFIX - Remove Xbox / Game Bar', 'YesNo', 'Warning', 'Button2')
+        if ("$ans" -ne 'Yes') { Log '   Xbox / Game Bar removal cancelled.'; return }
+        $pkgs = 'Microsoft.XboxGamingOverlay', 'Microsoft.GamingApp', 'Microsoft.XboxGameOverlay', 'Microsoft.XboxSpeechToTextOverlay', 'Microsoft.Xbox.TCUI', 'Microsoft.XboxIdentityProvider', 'Microsoft.XboxApp', 'Microsoft.GamingServices'
+        $n = 0
+        foreach ($p in $pkgs) { Get-AppxPackage -Name $p -ErrorAction SilentlyContinue | ForEach-Object { try { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop; $n++; Log ('   removed: ' + $p) } catch {} } }
+        Log ('   Xbox / Game Bar: removed ' + $n + ' package(s). Use the Install option to restore them.')
+    } },
+ @{ G='DEBLOAT (SAFE)'; Id='xboxinstall'; On=$false; T='Install / restore Xbox app + Game Bar';
+    D='Brings Xbox, Game Bar and Gaming Services back if they were removed. Re-registers them if still on the PC, otherwise opens the Microsoft Store pages so you can reinstall. Use this for clients who need Xbox services.';
+    Run={
+        Log '[*] Restoring Xbox + Game Bar...'
+        $pkgs = 'Microsoft.XboxGamingOverlay', 'Microsoft.GamingApp', 'Microsoft.XboxGameOverlay', 'Microsoft.XboxSpeechToTextOverlay', 'Microsoft.Xbox.TCUI', 'Microsoft.XboxIdentityProvider', 'Microsoft.GamingServices'
+        $done = 0
+        foreach ($p in $pkgs) {
+            Get-AppxPackage -AllUsers -Name $p -ErrorAction SilentlyContinue | ForEach-Object {
+                $mani = Join-Path $_.InstallLocation 'AppXManifest.xml'
+                if (Test-Path $mani) { try { Add-AppxPackage -DisableDevelopmentMode -Register $mani -ErrorAction Stop; $done++; Log ('   restored: ' + $p) } catch {} }
+            }
+        }
+        $missing = @($pkgs | Where-Object { -not (Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue) })
+        if ($missing.Count -gt 0) {
+            Log ('   ' + $missing.Count + ' package(s) not on the PC - opening Microsoft Store to reinstall...')
+            Start-Process 'ms-windows-store://pdp/?productid=9MV0B5HZVK9Z' -ErrorAction SilentlyContinue
+            Start-Process 'ms-windows-store://pdp/?productid=9NZKPSTSNW4P' -ErrorAction SilentlyContinue
+            Start-Process 'ms-windows-store://pdp/?productid=9MWPM2CQNLHN' -ErrorAction SilentlyContinue
+            [System.Windows.Forms.MessageBox]::Show("Re-registered $done package(s).`n`nSome were fully removed, so I opened the Microsoft Store pages for Xbox, Game Bar and Gaming Services - click Get / Install on each.", 'WEFIX - Install Xbox / Game Bar', 'OK', 'Information') | Out-Null
+        } else {
+            Log ('   Xbox + Game Bar restored (' + $done + ' package(s)).')
+            [System.Windows.Forms.MessageBox]::Show("Xbox + Game Bar restored ($done package(s)). You may need to sign in again in the Xbox app.", 'WEFIX - Install Xbox / Game Bar', 'OK', 'Information') | Out-Null
+        }
     } },
  @{ G='DEBLOAT (SAFE)'; Id='telemetry'; On=$true; T='Telemetry + useless services off';
     D='Disables DiagTrack, Maps, Retail Demo services. Keeps Defender, Store, Xbox, Search, Update.';
@@ -1842,6 +1983,19 @@ $Checks = @{
  'kernelmit' = { St 'na' 'run only if you accept lower security' }
  'autologgers' = { St 'na' 'run to stop Windows trace logging' }
  'logson' = { St 'na' 'run to turn Windows logging back on' }
+ 'optdrives' = { St 'na' 'run to TRIM SSDs / defrag HDDs' }
+ 'startupmgr' = { St 'na' 'open to choose what starts with Windows' }
+ 'safesvc' = {
+    $svcs = @('Fax', 'WbioSrvc', 'WMPNetworkSvc', 'WalletService', 'PhoneSvc', 'AJRouter', 'SCardSvr', 'ScDeviceEnum', 'SCPolicySvc', 'WerSvc', 'PcaSvc', 'diagnosticshub.standardcollector.service', 'RemoteRegistry', 'RetailDemo')
+    $auto = @($svcs | ForEach-Object { Get-Service -Name $_ -ErrorAction SilentlyContinue } | Where-Object { $_.StartType -eq 'Automatic' })
+    Chk ($auto.Count -eq 0) 'extra services on-demand / off' (([string]$auto.Count) + ' extra service(s) still auto-start') }
+ 'xboxremove' = {
+    if (@('Microsoft.XboxGamingOverlay', 'Microsoft.GamingApp', 'Microsoft.GamingServices' | Where-Object { Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue }).Count -gt 0) { St 'na' 'Xbox / Game Bar installed - tick to remove' } else { St 'na' 'Xbox / Game Bar already removed' } }
+ 'xboxinstall' = {
+    if (Get-AppxPackage -Name 'Microsoft.GamingApp' -ErrorAction SilentlyContinue) { St 'na' 'Xbox app present' } else { St 'na' 'Xbox app missing - tick to restore' } }
+ 'ddunv' = {
+    if ($Hw.Gpu -notmatch 'NVIDIA|GeForce|GTX|RTX') { return (St 'na' 'no NVIDIA GPU') }
+    St 'na' 'manual - clean-removes the NVIDIA driver, then reboot + reinstall' }
  'sysmain' = { SvcStatus (SvcCheck @('SysMain') 'Disabled') 'SysMain off' }
  'compattel' = {
     $r = TaskCheck $CpuTasks
@@ -1911,8 +2065,8 @@ function Start-WefixScan([switch]$Quiet) {
         $it.Status = $r.S
         Set-Badge $it.St $r.S
         $ScanTip.SetToolTip($it.St, $r.M)
+        if ($r.S -ne 'todo') { $it.Cb.Checked = $false }
         if (-not $Quiet) {
-            if ($r.S -eq 'done') { $it.Cb.Checked = $false }
             if ($r.S -eq 'todo') { Log ("   TO DO  {0}  -  {1}" -f $it.T, $r.M) }
         }
         $k++; Set-Progress $k $Items.Count
@@ -1989,7 +2143,7 @@ function Start-WefixClean([string]$set) {
             Start-Sleep -Seconds 2
         }
     }
-    $list = @($Items | Where-Object { $_.Clean -eq $set -and ($_.On -or $_.Cb.Checked) })
+    $list = @($Items | Where-Object { $_.Clean -eq $set -and ($_.On -or $_.Cb.Checked -or $_.T -notmatch '^ADVANCED') })
     $name = $(if ($set -eq 'fivem') { 'FIVEM CACHE' } else { 'WINDOWS CACHE' })
     Log ''
     Log "=== $name CLEAN ==="
