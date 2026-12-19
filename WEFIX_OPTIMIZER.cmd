@@ -511,7 +511,7 @@ $PrepAlways = @('cncmd', 'amdow', 'OneDrive', 'Teams', 'ms-teams', 'Widgets', 'P
 # ---------- services: original state is saved once, so Restore always returns to how the PC was before WEFIX ----------
 $SvcBackupFile = Join-Path $BK 'services_backup.json'
 function Load-SvcBackup {
-    $b = @{ Services = @{}; Tasks = @{}; Split = 'unset'; NoiseStartup = 'unset' }
+    $b = @{ Services = @{}; Tasks = @{}; Split = 'unset'; NoiseStartup = 'unset'; Mtu = @{} }
     if (Test-Path $SvcBackupFile) {
         try {
             $j = Get-Content $SvcBackupFile -Raw | ConvertFrom-Json
@@ -519,6 +519,7 @@ function Load-SvcBackup {
             foreach ($p in $j.Tasks.PSObject.Properties) { $b.Tasks[$p.Name] = $p.Value }
             if ($j.Split -ne $null) { $b.Split = $j.Split }
             if ($j.NoiseStartup -ne $null) { $b.NoiseStartup = $j.NoiseStartup }
+            if ($j.Mtu) { foreach ($p in $j.Mtu.PSObject.Properties) { $b.Mtu[$p.Name] = $p.Value } }
         } catch {}
     }
     return $b
@@ -573,6 +574,9 @@ function Restore-Services {
     $sa = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
     if ($b.NoiseStartup -eq 'none') { Remove-ItemProperty -Path $sa -Name 'AMDNoiseSuppression' -ErrorAction SilentlyContinue }
     elseif ($b.NoiseStartup -ne 'unset') { Set-ItemProperty -Path $sa -Name 'AMDNoiseSuppression' -Value ([Convert]::FromBase64String($b.NoiseStartup)) -Type Binary -ErrorAction SilentlyContinue }
+    foreach ($n in $b.Mtu.Keys) {
+        try { & netsh interface ipv4 set subinterface "$n" mtu=$([int]$b.Mtu[$n]) store=persistent | Out-Null } catch {}
+    }
     Log '   services, tasks and svchost setting restored'
 }
 # asked first, because closing them can drop a voice call, a mouse profile or unsaved work
@@ -862,6 +866,20 @@ $Items = @(
         RegSet 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\FTS' 'EnableRID61684' 1
         Log '   SILK Smoothness unhidden in NVIDIA Control Panel (restart needed)'
     } },
+ @{ G='PERFORMANCE / FPS'; Id='amdulps'; On=($Hw.Gpu -match 'Radeon|AMD'); T='AMD Radeon: disable ULPS (stutter / clock-drop fix)';
+    D='Turns off Ultra Low Power State on Radeon cards - a common cause of micro-stutter and clock drops in games. AMD only. Reverted by Restore. Needs a restart.';
+    Run={
+        if ($Hw.Gpu -notmatch 'Radeon|AMD') { Log '   no AMD / Radeon GPU - skipped'; return }
+        $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        $done = 0
+        Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.PSChildName -notmatch '^\d{4}$') { return }
+            $p = Join-Path $base $_.PSChildName
+            $desc = (Get-ItemProperty -LiteralPath $p -Name 'DriverDesc' -ErrorAction SilentlyContinue).DriverDesc
+            if ($desc -match 'Radeon|AMD') { RegSet $p 'EnableUlps' 0; RegSet $p 'EnableUlps_NA' '0' 'String'; $done++ }
+        }
+        if ($done -gt 0) { Log ('   ULPS disabled on ' + $done + ' Radeon adapter(s) (restart needed)') } else { Log '   no Radeon adapter registry key found' }
+    } },
  @{ G='PERFORMANCE / FPS'; Id='msimode'; On=$true; T='GPU MSI mode (lower GPU latency)';
     D='Puts the graphics card in Message-Signaled Interrupt mode. Same thing the "MSI Utility" tool does - set here in the registry, no extra program needed. Needs a restart.';
     Run={
@@ -905,6 +923,26 @@ $Items = @(
  @{ G='PERFORMANCE / FPS'; Id='automaint'; On=$false; T='ADVANCED: disable automatic maintenance';
     D='Stops Windows running scheduled maintenance (defrag, scans) on its own - no surprise mid-game slowdowns. Run them manually instead. Off by default.';
     Run={ RegSet 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' 'MaintenanceDisabled' 1 } },
+ @{ G='PERFORMANCE / FPS'; Id='obsprep'; On=$false; T='OBS / streaming prep (lower CPU while live)';
+    D='Sets OBS to Above Normal priority (persistent) and turns on hardware GPU scheduling so streaming uses less CPU; also bumps OBS now if it is running. Tip: in OBS set Encoder to NVENC. Off by default - tick it if you stream. Reverted by Restore.';
+    Run={
+        foreach ($exe in 'obs64.exe', 'obs32.exe') {
+            RegSet "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$exe\PerfOptions" 'CpuPriorityClass' 6
+        }
+        RegSet 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2
+        Get-Process obs64, obs32 -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'AboveNormal' } catch {} }
+        if ($Hw.Gpu -match 'NVIDIA|GeForce|GTX|RTX') { Log '   NVIDIA GPU found - in OBS set Encoder to NVIDIA NVENC H.264 (Settings > Output) to move encoding off the CPU' }
+        elseif ($Hw.Gpu -match 'Radeon|AMD') { Log '   AMD GPU found - in OBS set Encoder to AMD HW H.264 (AVC) (Settings > Output) to move encoding off the CPU' }
+        else { Log '   no hardware encoder GPU - in OBS use x264 preset veryfast at 720p to keep CPU down' }
+        Log '   OBS set to Above Normal priority; hardware GPU scheduling on (restart needed)'
+        $threads = 0
+        try { $threads = [int](Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum } catch {}
+        if ($threads -gt 0 -and $threads -le 4) {
+            $lt = "Your CPU has only $threads thread(s), so streaming + gaming together is tight and can drop frames.`n`nTo stop frame drops while live:`n  - OBS Encoder = your GPU encoder: NVIDIA NVENC or AMD HW H.264 / AVC (NOT x264)`n  - Cap in-game FPS (NVIDIA Control Panel, or Radeon Chill / Max FPS)`n  - Enable XMP / DOCP / EXPO in BIOS so RAM runs at full speed`n  - Stream at 720p, not 1080p (saves GPU + VRAM)`n  - Close Chrome and extra apps before going live`n`nA GPU encoder + DOCP usually fix it on their own."
+            [void][System.Windows.Forms.MessageBox]::Show($lt, 'WEFIX - Low-thread CPU + streaming', 'OK', 'Warning')
+            Log ('   NOTE: low-thread CPU (' + $threads + ' threads) - NVENC + 720p strongly recommended for streaming')
+        }
+    } },
  @{ G='NETWORK: PING / LATENCY / PACKET LOSS'; Id='tcp'; On=$true; T='TCP stack tuning';
     D='Receive scaling on, ECN/timestamps/RSC off. Less buffering delay, steadier ping.';
     Run={
@@ -936,6 +974,38 @@ $Items = @(
                 if (-not $set -and $_.RegistryKeyword) { try { Set-NetAdapterAdvancedProperty -Name $nm -RegistryKeyword $_.RegistryKeyword -RegistryValue 0 -ErrorAction Stop } catch {} }
             }
         }
+    } },
+ @{ G='NETWORK: PING / LATENCY / PACKET LOSS'; Id='mtu'; On=$false; T='Auto-find + set best MTU (anti-fragmentation)';
+    D='Tests packet sizes to find the largest that does not fragment, then sets your adapter MTU to match. Can steady a flaky connection and cut packet loss. Affects the whole adapter, not one game. Reverted by Restore. Off by default.';
+    Run={
+        $b = Load-SvcBackup
+        $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+        if ($adapters.Count -eq 0) { Log '   ! no active network adapter found'; return }
+        Log '   finding best MTU (testing packet sizes to 8.8.8.8, about 10s)...'
+        $payload = Invoke-Pumped {
+            param($target)
+            $lo = 1300; $hi = 1472; $best = 0
+            while ($lo -le $hi) {
+                $mid = [int](($lo + $hi) / 2)
+                $r = & ping $target -f -l $mid -n 1 -w 1000 2>$null | Out-String
+                if ($r -match 'TTL=' -and $r -notmatch 'fragment') { $best = $mid; $lo = $mid + 1 } else { $hi = $mid - 1 }
+            }
+            $best
+        } '8.8.8.8' 60
+        if (-not $payload -or ([int]$payload) -lt 1300) { Log '   ! could not measure MTU (no ping reply / ICMP blocked) - MTU left unchanged'; return }
+        $mtu = [int]$payload + 28
+        if ($mtu -gt 1500) { $mtu = 1500 }
+        Log ('   best payload ' + $payload + ' bytes  ->  MTU ' + $mtu)
+        foreach ($a in $adapters) {
+            $nm = $a.Name
+            try {
+                $cur = (Get-NetIPInterface -InterfaceAlias $nm -AddressFamily IPv4 -ErrorAction Stop).NlMtu
+                if (-not $b.Mtu.ContainsKey($nm)) { $b.Mtu[$nm] = [int]$cur }
+            } catch {}
+            & netsh interface ipv4 set subinterface "$nm" mtu=$mtu store=persistent 2>&1 | Out-Null
+            Log ('   ' + $nm + ' : MTU set to ' + $mtu + ' (restart recommended)')
+        }
+        Save-SvcBackup $b
     } },
  @{ G='NETWORK: PING / LATENCY / PACKET LOSS'; Id='nagle'; On=$true; T='Disable Nagle delay (TCP)';
     D='Sends small TCP packets immediately. Helps launchers/chat; game UDP traffic is unaffected.';
@@ -1147,6 +1217,15 @@ $Items = @(
     Run={
         if (-not (Test-Path $FiveMDir)) { Log '   FiveM not installed'; return }
         try { Add-MpPreference -ExclusionPath $FiveMDir -ErrorAction Stop; Log '   FiveM folder excluded from Defender' } catch { Log '   skipped (third-party antivirus or policy)' }
+    } },
+ @{ G='FIVEM ERROR FIXES'; Id='fivemblack'; On=$true; T='Fix FiveM/GTA black screen on alt-tab (minimise)';
+    D='Stops the ~5 second black screen when you alt-tab or minimise FiveM / GTA V. Disables MPO (the usual cause) and sets the games to fast fullscreen flags. Tip: set Screen Type to Borderless in game (see Guides). Reverted by Restore.';
+    Run={
+        RegSet 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode' 5
+        RegSet 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 0
+        $exes = @(Join-Path $FiveMDir 'FiveM.exe') + @(Find-GameExes | Where-Object { $_ -match 'FiveM|GTA5' })
+        foreach ($e in ($exes | Where-Object { Test-Path $_ } | Select-Object -Unique)) { Set-ExeFlags $e }
+        Log '   MPO off + Game DVR forced off + fullscreen flags set. In GTA/FiveM set Screen Type = Borderless for instant alt-tab (see Guides).'
     } },
  @{ G='FIVEM ERROR FIXES'; Id='fivemcachexml'; On=$false; T='Force FiveM to re-verify files (caches.xml)';
     D='Deletes caches.xml so FiveM re-checks its files next launch. Fixes "couldnt load component" and corrupt-cache error codes. Off by default.';
@@ -1603,6 +1682,16 @@ $Checks = @{
  'silk' = {
     if ($Hw.Gpu -notmatch 'NVIDIA|GeForce|GTX|RTX') { return (St 'na' 'no NVIDIA GPU') }
     Chk ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\FTS' 'EnableRID61684') -eq 1) 'SILK Smoothness unhidden' 'SILK Smoothness hidden' }
+ 'amdulps' = {
+    if ($Hw.Gpu -notmatch 'Radeon|AMD') { return (St 'na' 'no AMD / Radeon GPU') }
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $ulps = $null
+    Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName -notmatch '^\d{4}$') { return }
+        $p = Join-Path $base $_.PSChildName
+        if ((Get-ItemProperty -LiteralPath $p -Name 'DriverDesc' -ErrorAction SilentlyContinue).DriverDesc -match 'Radeon|AMD') { $ulps = (Get-ItemProperty -LiteralPath $p -Name 'EnableUlps' -ErrorAction SilentlyContinue).EnableUlps }
+    }
+    if ($ulps -eq 0) { St 'done' 'ULPS off (no clock-drop stutter)' } else { St 'todo' 'ULPS on (can cause Radeon stutter)' } }
  'msimode' = {
     $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_' })
     if ($gpu.Count -eq 0) { return (St 'na' 'no PCI GPU found') }
@@ -1611,6 +1700,10 @@ $Checks = @{
     Chk ($on -gt 0) 'GPU MSI mode on' 'GPU MSI mode off' }
  'ndu' = { Chk ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\Ndu' 'Start') -eq 4) 'Ndu disabled' 'Ndu service on' }
  'pagingexec' = { Chk ((RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' 'DisablePagingExecutive') -eq 1) 'kernel kept in RAM' 'kernel can page to disk' }
+ 'obsprep' = {
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\obs64.exe\PerfOptions'
+    $v = (Get-ItemProperty -LiteralPath $k -Name 'CpuPriorityClass' -ErrorAction SilentlyContinue).CpuPriorityClass
+    if ($v -eq 6) { St 'done' 'OBS set to Above Normal priority' } else { St 'todo' 'OBS process priority not set for streaming' } }
  'tcp' = {
     try {
         $o = Get-NetOffloadGlobalSetting -ErrorAction Stop
@@ -1624,6 +1717,11 @@ $Checks = @{
     $on = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Get-NetAdapterAdvancedProperty -Name $_.Name -ErrorAction SilentlyContinue } |
         Where-Object { $_.DisplayName -match 'Energy.Efficient|Green Ethernet|Advanced EEE|Power Saving|Ultra Low Power|Gigabit Lite|^EEE' -and $_.DisplayValue -notmatch 'Disabled|Off|No|Maximum Performance' })
     Chk ($on.Count -eq 0) 'no power saving on the adapter' ('still on: ' + (($on | ForEach-Object { $_.DisplayName }) -join ', ')) }
+ 'mtu' = {
+    $a = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+    if (-not $a) { return (St 'na' 'no active adapter detected') }
+    $m = (Get-NetIPInterface -InterfaceAlias $a.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue).NlMtu
+    St 'na' ('current MTU ' + $m + ' on ' + $a.Name + ' - run to auto-tune') }
  'nagle' = {
     $miss = 0
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -1722,6 +1820,8 @@ $Checks = @{
     Chk $m 'pagefile managed by Windows' 'pagefile is off or custom (can cause out-of-memory)' }
  'adspotlight' = { Chk ((RegVal 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures') -eq 1) 'extra ad blocking on' 'extra ad / Spotlight blocking off' }
  'mpo' = { Chk ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode') -eq 5) 'MPO disabled' 'MPO on (Windows default)' }
+ 'fivemblack' = {
+    if ((RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode') -eq 5) { St 'done' 'MPO off - alt-tab black screen fixed' } else { St 'todo' 'MPO on (causes black screen on alt-tab)' } }
  'cstates' = {
     if ($Hw.Laptop) { return (St 'na' 'skipped on laptops (heat / battery)') }
     $m = [regex]::Match(((& powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMIN) -join "`n"), 'Current AC.*?0x([0-9a-fA-F]+)')
@@ -1822,6 +1922,7 @@ function Start-WefixScan([switch]$Quiet) {
     $score = 0; if ($total -gt 0) { $score = [math]::Round(100 * $c.done / $total) }
     Log ("PC score: {0}%   |   {1} done   |   {2} to do   |   {3} not applicable" -f $score, $c.done, $c.todo, $c.na)
     Update-Score $score $c.done $c.todo
+    $script:LastScore = $score; $script:LastDone = $c.done; $script:LastTodo = $c.todo
     Update-Nav
     if (-not $Quiet) {
         Log 'Items already done were unticked. Press Apply Selected to fix only what is missing, or ONE CLICK for everything.'
@@ -1847,14 +1948,15 @@ function Run-Items($list, [switch]$NoBackup) {
     $script:Freed = [int64]0
     if (-not $NoBackup) { Start-WefixBackup }
     Set-Progress 0 $list.Count
-    $i = 0
+    $i = 0; $errs = 0
     foreach ($it in $list) {
         $i++
         Log ("[{0}/{1}] {2}" -f $i, $list.Count, $it.T)
-        try { & $it.Run | Out-Null } catch { Log ("   ! error: " + $_.Exception.Message); Write-Crash ("applying tweak '" + $it.Id + "'") $_ }
+        try { & $it.Run | Out-Null } catch { $errs++; Log ("   ! error: " + $_.Exception.Message); Write-Crash ("applying tweak '" + $it.Id + "'") $_ }
         Set-Progress $i $list.Count
         [System.Windows.Forms.Application]::DoEvents()
     }
+    $script:LastApplied = $list.Count - $errs; $script:LastTotal = $list.Count; $script:LastErrs = $errs; $script:LastWasClean = [bool]$NoBackup
     Log ''
     if ($script:Freed -gt 0) { Log ("Space freed: {0}" -f (Fmt-Size $script:Freed)) }
     if ($StFreedV) { $StFreedV.Text = Fmt-Size $script:Freed; if ($StCards) { Set-Ring $StCards[3] ([math]::Min(1.0, $script:Freed / 2GB)) } }
@@ -1864,6 +1966,18 @@ function Run-Items($list, [switch]$NoBackup) {
     Set-Busy $false
 }
 
+# a clear 'all done' popup: what ran, space freed, score, and whether the PC is fully optimized
+function Show-WefixSummary {
+    $applied = $script:LastApplied; $total = $script:LastTotal; $errs = $script:LastErrs
+    $freed = ''; if ($script:Freed -gt 0) { $freed = "`nSpace freed: " + (Fmt-Size $script:Freed) }
+    $err = ''; if ($errs -gt 0) { $err = "`n$errs item(s) hit an error - see the ACTIVITY log." }
+    $restart = ''; if (-not $script:LastWasClean) { $restart = "`n`nRestart your PC to apply everything." }
+    if ($script:LastTodo -le 0) { $verdict = 'Your PC is fully optimized - nothing left to do.' }
+    else { $verdict = ("{0} item(s) still to do (mostly optional / advanced)." -f $script:LastTodo) + "`nTick them and press Apply Selected to finish." }
+    $msg = ("WEFIX is finished.`n`n{0} of {1} tweak(s) applied.{2}{3}`n`nPC score: {4}%   ({5} done, {6} to do){7}`n`n{8}" -f $applied, $total, $freed, $err, $script:LastScore, $script:LastDone, $script:LastTodo, $restart, $verdict)
+    $icon = 'Information'; if ($errs -gt 0) { $icon = 'Warning' }
+    [void][System.Windows.Forms.MessageBox]::Show($msg, 'WEFIX OPTIMIZER - Complete', 'OK', $icon)
+}
 # runs the cleaner items of one set: the safe ones always, ADVANCED ones only when ticked
 function Start-WefixClean([string]$set) {
     if ($set -eq 'fivem') {
@@ -1941,6 +2055,8 @@ function Start-WefixRestore {
     $hp = "$env:WINDIR\System32\drivers\etc\hosts"
     if (Test-Path $hp) { try { (Get-Content $hp) | Where-Object { $_ -notmatch '# WEFIX' } | Set-Content $hp -ErrorAction Stop } catch {} }
     & netsh int tcp set global rsc=enabled | Out-Null
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' -Name 'OverlayTestMode' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Name 'AllowGameDVR' -ErrorAction SilentlyContinue
     Set-Service DiagTrack -StartupType Automatic -ErrorAction SilentlyContinue
     Set-Service dmwappushservice -StartupType Manual -ErrorAction SilentlyContinue
     Set-Service RetailDemo -StartupType Manual -ErrorAction SilentlyContinue
@@ -1972,6 +2088,9 @@ function Start-WefixRestore {
     foreach ($n in $GamePrioExes) {
         Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$n\PerfOptions" -Recurse -Force -ErrorAction SilentlyContinue
     }
+    foreach ($n in 'obs64.exe', 'obs32.exe') {
+        Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$n\PerfOptions" -Name 'CpuPriorityClass' -ErrorAction SilentlyContinue
+    }
     if (Test-Path "$BK\hwschmode.txt") {
         $v = (Get-Content "$BK\hwschmode.txt" -Raw).Trim()
         $gd = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
@@ -1983,6 +2102,12 @@ function Start-WefixRestore {
     $ck = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\csrss.exe\PerfOptions'
     if (Test-Path $ck) { RegSet $ck 'CpuPriorityClass' 3; RegSet $ck 'IoPriority' 2 }
     Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm\FTS' -Name 'EnableRID61684' -ErrorAction SilentlyContinue
+    $amdcls = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    Get-ChildItem $amdcls -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.PSChildName -notmatch '^\d{4}$') { return }
+        $p = Join-Path $amdcls $_.PSChildName
+        if ((Get-ItemProperty -LiteralPath $p -Name 'DriverDesc' -ErrorAction SilentlyContinue).DriverDesc -match 'Radeon|AMD') { Set-ItemProperty -LiteralPath $p -Name 'EnableUlps' -Value 1 -ErrorAction SilentlyContinue }
+    }
     Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\USB' -Name 'DisableSelectiveSuspend' -ErrorAction SilentlyContinue
     RegSet 'HKLM:\SYSTEM\CurrentControlSet\Services\Ndu' 'Start' 2
     RegSet 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' 'DisablePagingExecutive' 0
@@ -2171,8 +2296,43 @@ G-Sync: optional. It can add a little input delay when your FPS is
 GPU priority is set by WEFIX. Double-check per game:
   Settings > System > Display > Graphics > pick the game >
   Options > High performance.
-AMD: Radeon Anti-Lag On, Chill Off, Enhanced Sync Off,
-     Texture Filtering Quality Performance.
+
+================ AMD RADEON SOFTWARE (full profile) ================
+Radeon Software (Adrenalin) > Gaming > Graphics. Set Global, then
+per game. Recommended for FPS + low latency:
+  Radeon Anti-Lag ............. Enabled   (lower input latency)
+  Radeon Chill ................ Disabled  (it caps FPS to save power)
+  Radeon Boost ................ Disabled  (can blur in fast motion)
+  Radeon Image Sharpening ..... Optional  (80% looks good, tiny cost)
+  Radeon Enhanced Sync ........ Disabled  for pure low latency
+  Wait for Vertical Refresh ... Off, unless application specifies
+  Anti-Aliasing ............... Use application settings
+  Anisotropic Filtering ....... Use application settings (or Off)
+  Texture Filtering Quality ... Performance
+  Surface Format Optimization . Enabled
+  Tessellation Mode ........... Override: AMD optimized (or 8x)
+  OpenGL Triple Buffering ..... Off
+Graphics Profile ............. pick Esports / Standard, NOT
+                               "Optimize for power saving".
+FreeSync ..................... turn ON in Radeon Software AND on the
+                               monitor if both support it (smoother).
+Performance tab (Tuning): leave on Default - WEFIX does NOT overclock
+  or change power limits (that risks crashes / heat).
+WEFIX already does for AMD: disables ULPS (stutter fix), sets GPU MSI
+  mode, clears the AMD shader cache, and keeps Radeon services when a
+  Radeon is your main card.
+Streaming on AMD: in OBS use the AMD HW H.264 (AVC) encoder.
+AMD ReLive (built in - no OBS needed):
+  - Turn on in Radeon Software > Settings > General > ReLive (or the
+    Recording & Streaming tab). It captures/streams on the GPU (AMF),
+    so very low CPU use - great for weak CPUs.
+  - Instant Replay saves the last 30-60s on a hotkey (default
+    Ctrl+Shift+S); start/stop Record is Ctrl+Shift+R.
+  - Set Recording Resolution, FPS and Bitrate there. ~30-50 Mbps for
+    local 1080p60 clips; lower bitrate for live streaming.
+  - Use ReLive OR OBS, not both at once - they fight for the encoder.
+  - OBS wins for scenes, overlays and a webcam layout; ReLive is
+    lighter and simpler for quick clips and solo streams.
 
 ================ MOUSE / 1000 Hz - THE SAFE WAY ================
 Windows cannot force polling rate. WEFIX already removed pointer
@@ -2223,6 +2383,9 @@ gives the same 1000 Hz with none of that risk.
          the pagefile (ADVANCED), then restart.
       entitlement / DLC / Rockstar login    -> open GTA V once in
          Steam/Epic/Rockstar and sign in; not a Windows fix.
+      black screen ~5s on alt-tab / minimise -> run "Fix FiveM/GTA
+         black screen on alt-tab", and set Screen Type = Borderless
+         in game (exclusive Fullscreen causes the black flash).
   - Missing DLL errors in FiveM: also run "Fix game DLL errors"
     (Visual C++) in Repair / Health.
   - Restore removes the firewall rules and the Defender exclusion.
@@ -2288,6 +2451,40 @@ gives the same 1000 Hz with none of that risk.
   - Use "Test Ping / Loss" to see if loss is your router or ISP.
   - Pause downloads, streaming and cloud sync while gaming.
   - Task Manager > Startup apps: disable launchers you don't need.
+
+================ STREAMING (OBS) ================
+  - Tick "OBS / streaming prep" (Performance / FPS group) then Apply.
+    It sets OBS to Above Normal priority and turns on hardware GPU
+    scheduling so streaming uses less CPU. Reversible via Restore.
+  - BIGGEST CPU FIX - in OBS, Settings > Output (Output Mode Advanced):
+      Encoder = NVIDIA NVENC H.264 (NVIDIA) or AMD HW H.264 / AVC (AMD).
+      This encodes on the GPU, not the CPU. Use x264 only if your PC
+      has no hardware encoder.
+  - Settings > Video:
+      Output (Scaled) Resolution 1280x720 (use 1920x1080 only if your
+      GPU handles it). FPS 30 or 60 - 720p60 / 1080p30 is the sweet spot.
+  - Use Game Capture, not Display or Window Capture (far lighter).
+  - Right-click the preview > Disable Preview while live (saves GPU).
+  - Settings > Advanced > Process Priority = Above Normal.
+  - If you must use x264: Preset veryfast, never "slow".
+  - Keep GPU drivers updated - NVENC / AMD AVC quality improves with drivers.
+  - WEFIX never edits your OBS scenes or config files.
+
+  --- WEBCAM / CAM ON ---
+  - A camera adds CPU load. In the camera source > Properties:
+      Resolution/FPS Type = Custom.
+      Set Resolution + FPS to what you actually show (e.g. 1280x720
+      at 30 FPS) - do NOT capture 1080p60 for a small cam box.
+  - Video Format: if CPU is high try MJPEG; if the cam lags or drops,
+    switch back to YUY2 / NV12. Keep whichever looks smoother.
+  - Right-click the camera source > Deactivate when not shown, so it
+    only runs while it is actually on screen.
+  - Match the cam FPS to your canvas FPS (usually 30).
+  - Close the camera's own app (Logi Capture, G HUB, OEM webcam tool)
+    while streaming - it fights OBS for the device and wastes CPU.
+  - Background removal: use NVIDIA Broadcast (runs on the GPU) instead
+    of a CPU-based remover if you have an NVIDIA card.
+  - Turn OFF "Use Buffering" on the device for lower cam delay.
 '@
 
 # ==========================================================================
@@ -2632,7 +2829,7 @@ $Combo.Add_SelectedIndexChanged({ Update-Thermal })
 $btnSA.Add_LinkClicked({ foreach ($it in $Items) { if ($it.Card.Visible) { $it.Cb.Checked = $true } } })
 $btnSD.Add_LinkClicked({ Set-Defaults })
 $btnSN.Add_LinkClicked({ foreach ($it in $Items) { if ($it.Card.Visible) { $it.Cb.Checked = $false } } })
-$btnSel.Add_Click({ Run-Items @($Items | Where-Object { $_.Cb.Checked }) })
+$btnSel.Add_Click({ Run-Items @($Items | Where-Object { $_.Cb.Checked }); Show-WefixSummary })
 $btnAll.Add_Click({
     $tier = Get-AutoTier $Hw
     $lap = 'desktop'; if ($Hw.Laptop) { $lap = 'laptop' }
@@ -2649,6 +2846,7 @@ $btnAll.Add_Click({
     Start-WefixCpuCheck
     Start-WefixDiagnose
     Log ("Full log saved to: {0}" -f $LogFile)
+    Show-WefixSummary
 })
 $btnScan.Add_Click({ Start-WefixScan })
 $btnCW.Add_Click({ Start-WefixClean 'win' })
